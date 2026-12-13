@@ -1,0 +1,9 @@
+{
+  "target_user": "username",
+  "tg_bot_token": "",
+  "tg_chat_id": "",
+  "check_min_sec": 120,
+  "check_max_sec": 180,
+  "headless": false,
+  "browser_path": ""
+}
