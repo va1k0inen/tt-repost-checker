@@ -41,10 +41,11 @@ type Config struct {
 	CheckMaxSec int    `json:"check_max_sec"`
 	Headless    bool   `json:"headless"`
 	BrowserPath string `json:"browser_path"` // пусто = найти Chrome/Edge самому
+	WaitSec     int    `json:"wait_sec"`     // сколько ждать загрузку страницы и ответ
 }
 
 func loadConfig() (Config, error) {
-	cfg := Config{CheckMinSec: 120, CheckMaxSec: 180}
+	cfg := Config{CheckMinSec: 120, CheckMaxSec: 180, WaitSec: 90}
 	raw, err := os.ReadFile(configFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		tmpl, _ := json.MarshalIndent(cfg, "", "  ")
@@ -67,6 +68,9 @@ func loadConfig() (Config, error) {
 	}
 	if cfg.CheckMinSec < 1 || cfg.CheckMaxSec < cfg.CheckMinSec {
 		return cfg, errors.New("неверный интервал check_min_sec / check_max_sec")
+	}
+	if cfg.WaitSec < 10 {
+		return cfg, errors.New("wait_sec должен быть не меньше 10")
 	}
 	return cfg, nil
 }
@@ -186,55 +190,55 @@ func findTab(page *rod.Page) *rod.Element {
 	return nil
 }
 
-func fetchReposts(ctx context.Context, page *rod.Page, cfg Config) ([]Repost, error) {
-	// Общий лимит на один цикл, чтобы ничего не зависло навсегда.
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+// waitTab ждёт появления вкладки репостов не дольше timeout.
+func waitTab(ctx context.Context, page *rod.Page, timeout time.Duration) *rod.Element {
+	deadline := time.Now().Add(timeout)
+	for {
+		if tab := findTab(page); tab != nil {
+			return tab
+		}
+		if time.Now().After(deadline) || !sleep(ctx, 2*time.Second) {
+			return nil
+		}
+	}
+}
+
+func fetchReposts(parent context.Context, page *rod.Page, cfg Config) ([]Repost, error) {
+	wait := time.Duration(cfg.WaitSec) * time.Second
+	// Общий лимит на цикл: загрузка, вкладка, ответ и запас.
+	ctx, cancel := context.WithTimeout(parent, 3*wait+time.Minute)
 	defer cancel()
 	p := page.Context(ctx)
 
-	if err := p.Navigate("https://www.tiktok.com/@" + cfg.TargetUser); err != nil {
-		return nil, fmt.Errorf("загрузка страницы: %w", err)
-	}
-	if !sleep(ctx, 6*time.Second) {
-		return nil, ctx.Err()
-	}
+	listenCtx, stopListen := context.WithCancel(ctx)
+	defer stopListen()
+	lp := page.Context(listenCtx)
 
-	// Имитация активности, ошибки здесь не критичны.
-	_ = p.Mouse.MoveTo(proto.NewPoint(float64(100+rand.IntN(400)), float64(100+rand.IntN(400))))
-	_, _ = p.Eval(`() => window.scrollBy(0, 300)`)
-	if !sleep(ctx, 2*time.Second) {
-		return nil, ctx.Err()
-	}
-
-	captcha := func() {
-		if !cfg.Headless {
-			log.Print("Даю 30 секунд на ручное решение капчи в окне браузера...")
-			sleep(ctx, 30*time.Second)
-		}
-	}
-
-	tab := findTab(p)
-	if tab == nil {
-		captcha()
-		return nil, errors.New("вкладка репостов не найдена (капча или профиль закрыт)")
-	}
-
-	waitCtx, stopWait := context.WithTimeout(ctx, 30*time.Second)
-	defer stopWait()
-	wp := page.Context(waitCtx)
-
+	// Эти переменные пишет слушатель. Читать их можно только после <-finished.
 	var (
 		requestID proto.NetworkRequestID
 		status    int
 		body      []byte
 		bodyErr   error
 		done      bool
+		requested bool
+		failure   string
 	)
-	// Подписываемся до клика, чтобы не пропустить ответ.
-	wait := wp.EachEvent(
+	// Подписываемся ДО загрузки страницы: TikTok может запросить репосты раньше клика.
+	listen := lp.EachEvent(
+		func(e *proto.NetworkRequestWillBeSent) {
+			if strings.Contains(e.Request.URL, "/api/repost/item_list") {
+				requested = true
+			}
+		},
 		func(e *proto.NetworkResponseReceived) {
 			if strings.Contains(e.Response.URL, "/api/repost/item_list") {
 				requestID, status = e.RequestID, e.Response.Status
+			}
+		},
+		func(e *proto.NetworkLoadingFailed) {
+			if requestID != "" && e.RequestID == requestID {
+				failure = e.ErrorText
 			}
 		},
 		// Тело читаем только после того, как оно загрузилось целиком.
@@ -243,7 +247,7 @@ func fetchReposts(ctx context.Context, page *rod.Page, cfg Config) ([]Repost, er
 				return false
 			}
 			done = true
-			res, err := proto.NetworkGetResponseBody{RequestID: requestID}.Call(wp)
+			res, err := proto.NetworkGetResponseBody{RequestID: requestID}.Call(lp)
 			switch {
 			case err != nil:
 				bodyErr = err
@@ -255,23 +259,97 @@ func fetchReposts(ctx context.Context, page *rod.Page, cfg Config) ([]Repost, er
 			return true
 		},
 	)
-
-	if err := tab.Context(waitCtx).Click(proto.InputMouseButtonLeft, 1); err != nil {
-		captcha()
-		return nil, fmt.Errorf("клик по вкладке: %w", err)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		listen()
+	}()
+	got := func() bool {
+		select {
+		case <-finished:
+			return done
+		default:
+			return false
+		}
 	}
-	wait()
+	result := func() ([]Repost, error) {
+		switch {
+		case status != http.StatusOK:
+			return nil, fmt.Errorf("API репостов вернул статус %d", status)
+		case bodyErr != nil:
+			return nil, fmt.Errorf("чтение ответа: %w", bodyErr)
+		case len(body) == 0:
+			return nil, errors.New("TikTok вернул пустой ответ (возможно, распознал автоматизацию)")
+		}
+		return parseReposts(body)
+	}
+	// Паузу на капчу отсчитываем от parent, чтобы лимит цикла её не обрезал.
+	captcha := func() {
+		if !cfg.Headless {
+			log.Print("Даю 30 секунд на ручное решение капчи в окне браузера...")
+			sleep(parent, 30*time.Second)
+		}
+	}
 
+	navCtx, stopNav := context.WithTimeout(ctx, wait)
+	defer stopNav()
+	if err := page.Context(navCtx).Navigate("https://www.tiktok.com/@" + cfg.TargetUser); err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("загрузка страницы: %w", err)
+		}
+		log.Print("Страница грузится долго, продолжаю ждать вкладку...")
+	}
+
+	tab := waitTab(ctx, p, wait)
+	// Даём странице дорисоваться: вкладка может пересоздаться.
+	if tab != nil && !sleep(ctx, 5*time.Second) {
+		return nil, ctx.Err()
+	}
+	if got() {
+		return result()
+	}
+	if tab = findTab(p); tab == nil {
+		captcha()
+		return nil, errors.New("вкладка репостов не найдена (медленная загрузка, капча или закрытый профиль)")
+	}
+
+	// Имитация активности, ошибки здесь не критичны.
+	_ = p.Mouse.MoveTo(proto.NewPoint(float64(100+rand.IntN(400)), float64(100+rand.IntN(400))))
+	_, _ = p.Eval(`() => window.scrollBy(0, 300)`)
+	if !sleep(ctx, 2*time.Second) {
+		return nil, ctx.Err()
+	}
+
+	clickCtx, stopClick := context.WithTimeout(ctx, 15*time.Second)
+	defer stopClick()
+	if err := tab.Context(clickCtx).Click(proto.InputMouseButtonLeft, 1); err != nil {
+		// Обычно вкладку перекрывает всплывающее окно, тогда кликаем через JS.
+		log.Printf("Обычный клик не прошёл (%v), пробую через JS.", err)
+		if _, err := tab.Context(ctx).Eval(`() => this.click()`); err != nil && !got() {
+			return nil, fmt.Errorf("клик по вкладке: %w", err)
+		}
+	}
+
+	select {
+	case <-finished:
+	case <-time.After(wait):
+		stopListen()
+		<-finished
+	}
+	if done {
+		return result()
+	}
+
+	captcha()
 	switch {
-	case !done:
-		captcha()
-		return nil, errors.New("нет ответа со списком репостов")
-	case status != http.StatusOK:
-		return nil, fmt.Errorf("API репостов вернул статус %d", status)
-	case bodyErr != nil:
-		return nil, fmt.Errorf("чтение ответа: %w", bodyErr)
+	case failure != "":
+		return nil, fmt.Errorf("запрос репостов оборвался: %s", failure)
+	case requestID != "":
+		return nil, errors.New("ответ начал приходить, но не загрузился: увеличьте wait_sec")
+	case requested:
+		return nil, errors.New("запрос репостов ушёл, но ответа нет: увеличьте wait_sec")
 	}
-	return parseReposts(body)
+	return nil, errors.New("браузер не отправил запрос /api/repost/item_list")
 }
 
 func message(cfg Config, r Repost) string {
@@ -338,6 +416,13 @@ func run(ctx context.Context) error {
 
 	page, err := browser.Page(proto.TargetCreateTarget{})
 	if err != nil {
+		return err
+	}
+	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+		return err
+	}
+	// Без этого часть запросов может уйти через service worker и остаться незамеченной.
+	if err := (proto.NetworkSetBypassServiceWorker{Bypass: true}).Call(page); err != nil {
 		return err
 	}
 
